@@ -1,6 +1,7 @@
 #include "Limelight-internal.h"
 #include "ClientRoaming.h"
 #include "FrameWarp.h"
+#include "QuickSuspend.h"
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -88,6 +89,7 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
         struct {
             uint8_t focusType;
         } setTextFocus;
+        LI_QUICK_SUSPEND_STATE quickSuspend;
         struct {
             uint32_t width;
             uint32_t height;
@@ -122,6 +124,7 @@ static bool stopping;
 static bool disconnectPending;
 static bool encryptedControlStream;
 static atomic_bool hdrEnabled;
+static atomic_uint quickSuspendNextId; // Request ids of Quick Suspend, per connection
 static SS_HDR_METADATA hdrMetadata;
 static PLT_MUTEX hdrMutex;
 
@@ -173,6 +176,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_FRAME_WARP_MODEL 20
 #define IDX_FRAME_WARP_TAGS 21
 #define IDX_FRAME_WARP_MASK 22
+#define IDX_QUICK_SUSPEND 23
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -201,6 +205,7 @@ static const short packetTypesGen3[] = {
     -1,     // Frame Warp model (unused)
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
+    -1,     // Quick Suspend (unused)
 };
 static const short packetTypesGen4[] = {
     0x0606, // Request IDR frame
@@ -226,6 +231,7 @@ static const short packetTypesGen4[] = {
     -1,     // Frame Warp model (unused)
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
+    -1,     // Quick Suspend (unused)
 };
 static const short packetTypesGen5[] = {
     0x0305, // Start A
@@ -251,6 +257,7 @@ static const short packetTypesGen5[] = {
     -1,     // Frame Warp model (unused)
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
+    -1,     // Quick Suspend (unused)
 };
 static const short packetTypesGen7[] = {
     0x0305, // Start A
@@ -276,6 +283,7 @@ static const short packetTypesGen7[] = {
     -1,     // Frame Warp model (unused)
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
+    -1,     // Quick Suspend (unused)
 };
 static const short packetTypesGen7Enc[] = {
     0x0302, // Request IDR frame
@@ -301,6 +309,7 @@ static const short packetTypesGen7Enc[] = {
     FRAME_WARP_ID_MODEL, // Frame Warp model (Rubylight protocol extension)
     FRAME_WARP_ID_TAGS, // Frame Warp frame tags (Rubylight protocol extension)
     FRAME_WARP_ID_MASK, // Frame Warp HUD mask (Rubylight protocol extension)
+    QUICK_SUSPEND_ID, // Quick Suspend (Rubylight protocol extension)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -399,6 +408,7 @@ int initializeControlStream(void) {
 
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
     FrameWarpInitialize();
+    atomic_store_explicit(&quickSuspendNextId, 1, memory_order_relaxed);
 
     if (AppVersionQuad[0] == 3) {
         packetTypes = (short*)packetTypesGen3;
@@ -1239,6 +1249,11 @@ static void asyncCallbackThreadFunc(void* context) {
 
             ListenerCallbacks.setTextFocus(queuedCb->data.setTextFocus.focusType);
             break;
+        case IDX_QUICK_SUSPEND:
+            // Every report is delivered in order: the answer to a request must not be lost
+            // behind a push, so nothing is collapsed here.
+            ListenerCallbacks.quickSuspendState(&queuedCb->data.quickSuspend);
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1259,7 +1274,8 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST] ||
            packetType == packetTypes[IDX_DS_ADAPTIVE_TRIGGERS] ||
            packetType == packetTypes[IDX_TEXT_FOCUS] ||
-           packetType == packetTypes[IDX_RESOLUTION_CHANGE];
+           packetType == packetTypes[IDX_RESOLUTION_CHANGE] ||
+           packetType == packetTypes[IDX_QUICK_SUSPEND];
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
@@ -1387,6 +1403,24 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         queuedCb->data.resolutionChange.width = width;
         queuedCb->data.resolutionChange.height = height;
         queuedCb->typeIndex = IDX_RESOLUTION_CHANGE;
+    }
+    else if (ctlHdr->type == packetTypes[IDX_QUICK_SUSPEND]) {
+        int payloadLength = packetLength - (int)sizeof(*ctlHdr);
+
+        // A host that didn't announce it, or a plaintext stream, gets nothing from us. A frame
+        // that breaks a rule (too big, short, wrong version, kind or state) is dropped.
+        if (!QuickSuspendNegotiated || !(EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2)) {
+            Limelog("Ignoring a Quick Suspend message the host sent without being asked\n");
+            free(queuedCb);
+            return;
+        }
+        if (payloadLength > QUICK_SUSPEND_MAX_PAYLOAD ||
+                !QuickSuspendDecodeState((const uint8_t*)(ctlHdr + 1), payloadLength, &queuedCb->data.quickSuspend)) {
+            free(queuedCb);
+            return;
+        }
+
+        queuedCb->typeIndex = IDX_QUICK_SUSPEND;
     }
     else {
         // Unhandled packet type from needsAsyncCallback()
@@ -2642,6 +2676,44 @@ int LiRequestResolutionChange(int width, int height) {
     payload[2] = LE32((uint32_t)height);
     return sendMessageAndForget(packetTypes[IDX_DYNAMIC_PARAM_CHANGE], sizeof(payload), payload,
                                 CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -4;
+}
+
+bool LiIsQuickSuspendNegotiated(void) {
+    return QuickSuspendNegotiated;
+}
+
+int LiSendQuickSuspendRequest(uint8_t op, uint32_t* requestId) {
+    uint8_t payload[QUICK_SUSPEND_REQUEST_SIZE];
+    uint32_t id;
+
+    if (op < LI_QUICK_SUSPEND_OP_QUERY || op > LI_QUICK_SUSPEND_OP_RESUME) {
+        return LI_ERR_UNSUPPORTED;
+    }
+    if (stopping) {
+        return -3;
+    }
+    if (!QuickSuspendNegotiated || !IS_SUNSHINE() || !encryptedControlStream || AppVersionQuad[0] < 7 ||
+            !(EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2) || packetTypes == NULL ||
+            packetTypes[IDX_QUICK_SUSPEND] == -1 || peer == NULL ||
+            peer->state != ENET_PEER_STATE_CONNECTED) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    // Nonzero, and the counter skips 0 when it wraps
+    do {
+        id = atomic_fetch_add_explicit(&quickSuspendNextId, 1, memory_order_relaxed);
+    } while (id == 0);
+
+    QuickSuspendEncodeRequest(payload, op, id);
+    if (!sendMessageAndForget(packetTypes[IDX_QUICK_SUSPEND], sizeof(payload), payload,
+                              CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false)) {
+        return -1;
+    }
+
+    if (requestId != NULL) {
+        *requestId = id;
+    }
+    return 0;
 }
 
 int LiSetFrameWarpEnabled(bool enabled) {

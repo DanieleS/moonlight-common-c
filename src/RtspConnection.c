@@ -1,6 +1,7 @@
 #include "Limelight-internal.h"
 #include "Rtsp.h"
 #include "FrameWarp.h"
+#include "QuickSuspend.h"
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
@@ -1325,6 +1326,19 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                     FrameWarpNegotiated = true;
                     Limelog("Frame Warp: advertised by the host, enabled\n");
                 }
+            }
+        }
+
+        // Quick Suspend: the host lists 0x554B in an a=x-rl-control line. It only runs on the
+        // encrypted control stream of a Sunshine family host (checked again when sending and
+        // receiving). Without the id nothing Quick Suspend related is ever sent.
+        if (QuickSuspendIsListed(response.payload)) {
+            if (!IS_SUNSHINE() || !APP_VERSION_AT_LEAST(7, 1, 431)) {
+                Limelog("Quick Suspend: needs the encrypted control stream, not using it\n");
+            }
+            else {
+                QuickSuspendNegotiated = true;
+                Limelog("Quick Suspend: advertised by the host\n");
             }
         }
 

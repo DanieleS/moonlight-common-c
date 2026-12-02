@@ -642,6 +642,39 @@ typedef void(*ConnListenerSetTextFocus)(uint8_t focusType);
 // This is a Foundation Sunshine protocol extension.
 typedef void(*ConnListenerResolutionChanged)(uint32_t width, uint32_t height);
 
+// Quick Suspend: the state of the running game on the host, in answer to a request made with
+// LiSendQuickSuspendRequest() (requestId is then the id it returned) or pushed because
+// something else changed it (requestId is 0). Every report is delivered, in order. Only called
+// when LiIsQuickSuspendNegotiated(). Runs on the async callback thread.
+typedef struct _LI_QUICK_SUSPEND_STATE {
+    uint32_t requestId;            // 0 for a push no request of ours caused
+    uint8_t state;                 // LI_QUICK_SUSPEND_STATE_*
+    uint8_t reason;                // LI_QUICK_SUSPEND_REASON_*
+    uint16_t suspendedCount;       // Processes frozen, 0 unless suspended
+    uint64_t suspendedSinceUnixMs; // 0 unless suspended
+} LI_QUICK_SUSPEND_STATE, *PLI_QUICK_SUSPEND_STATE;
+
+#define LI_QUICK_SUSPEND_STATE_UNAVAILABLE 0 // Off for this game, or nothing to pause
+#define LI_QUICK_SUSPEND_STATE_READY       1 // Can be suspended
+#define LI_QUICK_SUSPEND_STATE_SUSPENDED   2
+#define LI_QUICK_SUSPEND_STATE_RESUMING    3
+#define LI_QUICK_SUSPEND_STATE_REFUSED     4 // The request was refused, the game is unchanged
+
+#define LI_QUICK_SUSPEND_REASON_NONE                0
+#define LI_QUICK_SUSPEND_REASON_DISABLED_FOR_APP    1
+#define LI_QUICK_SUSPEND_REASON_NO_OWNED_PROCESS    2
+#define LI_QUICK_SUSPEND_REASON_ANTI_CHEAT_DETECTED 3
+#define LI_QUICK_SUSPEND_REASON_PROTECTED_PROCESS   4
+#define LI_QUICK_SUSPEND_REASON_DENYLISTED_PROCESS  5
+#define LI_QUICK_SUSPEND_REASON_GUESTS_ACTIVE       6
+#define LI_QUICK_SUSPEND_REASON_COOP_SESSION        7
+#define LI_QUICK_SUSPEND_REASON_NOT_OWNER           8
+#define LI_QUICK_SUSPEND_REASON_SESSION_BUSY        9
+#define LI_QUICK_SUSPEND_REASON_NO_SESSION          10
+#define LI_QUICK_SUSPEND_REASON_IO_OR_OS_ERROR      11 // Also what an unknown reason reads as
+
+typedef void(*ConnListenerQuickSuspendState)(const LI_QUICK_SUSPEND_STATE* state);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -658,6 +691,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
     ConnListenerSetTextFocus setTextFocus;
     ConnListenerResolutionChanged resolutionChanged;
+    ConnListenerQuickSuspendState quickSuspendState; // NULL allowed
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1267,6 +1301,24 @@ int LiGetClientRoamingStatus(void);
 
 // Number of successful moves in this connection.
 uint32_t LiGetClientRoamingCount(void);
+
+// Quick Suspend (control message 0x554B): freezes the running game on the host and resumes it.
+// Nothing is ever sent unless the host announced it, so a client can offer the feature just by
+// checking LiIsQuickSuspendNegotiated().
+
+// Returns true when the host announced Quick Suspend and the encrypted control stream is in
+// use. Valid after the RTSP handshake.
+bool LiIsQuickSuspendNegotiated(void);
+
+#define LI_QUICK_SUSPEND_OP_QUERY   1
+#define LI_QUICK_SUSPEND_OP_SUSPEND 2
+#define LI_QUICK_SUSPEND_OP_RESUME  3
+
+// Sends a request, reliably. On success returns 0 and stores the nonzero id the host echoes in
+// its answer (see ConnListenerQuickSuspendState) in requestId (which may be NULL). Returns
+// LI_ERR_UNSUPPORTED when it was not negotiated, the control stream isn't encrypted or isn't
+// connected, or the op is unknown, and -1 when the send failed.
+int LiSendQuickSuspendRequest(uint8_t op, uint32_t* requestId);
 
 // Frame Warp (see STREAM_CONFIGURATION.frameWarp). The request is sent by the library once the
 // control stream runs, and the host then sends the model, the per frame tags and the HUD mask.
