@@ -36,6 +36,7 @@ extern bool ReferenceFrameInvalidationSupported;
 extern bool VideoFecControlSupported;
 extern bool ClientRoamingNegotiated;
 extern bool FrameWarpNegotiated;
+extern bool QuickSuspendNegotiated;
 extern int NegotiatedChromaPacking;
 
 extern uint16_t RtspPortNumber;
