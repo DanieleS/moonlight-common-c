@@ -44,6 +44,7 @@ static void fakeClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t
 static void fakeClSetTextFocus(uint8_t focusType) {}
 static void fakeClResolutionChanged(uint32_t width, uint32_t height) {}
 static void fakeClQuickSuspendState(const LI_QUICK_SUSPEND_STATE* state) {}
+static void fakeClLaunchCurtain(const LI_LAUNCH_CURTAIN_STATE* state) {}
 
 static CONNECTION_LISTENER_CALLBACKS fakeClCallbacks = {
     .stageStarting = fakeClStageStarting,
@@ -62,6 +63,7 @@ static CONNECTION_LISTENER_CALLBACKS fakeClCallbacks = {
     .setTextFocus = fakeClSetTextFocus,
     .resolutionChanged = fakeClResolutionChanged,
     .quickSuspendState = fakeClQuickSuspendState,
+    .launchCurtain = fakeClLaunchCurtain,
 };
 
 void fixupMissingCallbacks(PDECODER_RENDERER_CALLBACKS* drCallbacks, PAUDIO_RENDERER_CALLBACKS* arCallbacks,
@@ -157,6 +159,9 @@ void fixupMissingCallbacks(PDECODER_RENDERER_CALLBACKS* drCallbacks, PAUDIO_REND
         }
         if ((*clCallbacks)->resolutionChanged == NULL) {
             (*clCallbacks)->resolutionChanged = fakeClResolutionChanged;
+        }
+        if ((*clCallbacks)->launchCurtain == NULL) {
+            (*clCallbacks)->launchCurtain = fakeClLaunchCurtain;
         }
         if ((*clCallbacks)->quickSuspendState == NULL) {
             (*clCallbacks)->quickSuspendState = fakeClQuickSuspendState;

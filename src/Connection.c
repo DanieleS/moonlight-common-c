@@ -30,6 +30,7 @@ bool VideoFecControlSupported;
 bool ClientRoamingNegotiated;
 bool FrameWarpNegotiated;
 bool QuickSuspendNegotiated;
+bool LaunchCurtainNegotiated;
 int NegotiatedChromaPacking;
 uint16_t RtspPortNumber;
 uint16_t ControlPortNumber;
@@ -277,6 +278,7 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     ClientRoamingNegotiated = false;
     FrameWarpNegotiated = false;
     QuickSuspendNegotiated = false;
+    LaunchCurtainNegotiated = false;
     NegotiatedChromaPacking = 0;
     memcpy(&StreamConfig, streamConfig, sizeof(StreamConfig));
     RemoteAddrString = strdup(serverInfo->address);
