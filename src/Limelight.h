@@ -173,6 +173,13 @@ typedef struct _STREAM_CONFIGURATION {
 
     // Widest HUD mask the client takes (cells), at most 2048. 0 = no mask.
     int frameWarpMaskMaxWidth;
+
+    // Launch curtain: nonzero when this launch asked the host for it (rlLaunchCurtain=1 on the
+    // /launch request, which the client only adds when the host announced it in /serverinfo).
+    // 0x5548 is only taken when this is set and the host lists it in an a=x-rl-control line of
+    // its RTSP DESCRIBE response; with any other host nothing changes. See
+    // LiIsLaunchCurtainNegotiated().
+    int launchCurtain;
 } STREAM_CONFIGURATION, *PSTREAM_CONFIGURATION;
 
 #define LI_FRAME_WARP_NO_CONTROLLER 0xFF
@@ -675,6 +682,47 @@ typedef struct _LI_QUICK_SUSPEND_STATE {
 
 typedef void(*ConnListenerQuickSuspendState)(const LI_QUICK_SUSPEND_STATE* state);
 
+// Launch curtain (control message 0x5548): where the game stands on the host while it starts,
+// so the client can keep its connecting screen over the stream until the game's window is in
+// front. Only called when LiIsLaunchCurtainNegotiated(). Every valid frame is delivered, in
+// order, including heartbeats (a new sequence, same state); the client keeps the newest
+// sequence and treats a frame with a lifting phase as final whatever its sequence. Runs on the
+// async callback thread. Texts are NUL terminated UTF-8.
+typedef struct _LI_LAUNCH_CURTAIN_STATE {
+    uint8_t version;
+    uint8_t phase;       // LI_LAUNCH_CURTAIN_PHASE_*. Any unknown value was already read as READY
+    uint8_t flags;       // LI_LAUNCH_CURTAIN_FLAG_*
+    uint8_t promptKind;  // LI_LAUNCH_CURTAIN_PROMPT_*. Unknown reads as OTHER
+    uint32_t sequence;
+    uint32_t elapsedMs;
+    char launcher[33];   // steam, epic, ea, ubisoft, xbox, battlenet, gog, riot, windows or empty
+    char title[257];
+    char reason[257];
+} LI_LAUNCH_CURTAIN_STATE, *PLI_LAUNCH_CURTAIN_STATE;
+
+#define LI_LAUNCH_CURTAIN_PHASE_PREPARING        0
+#define LI_LAUNCH_CURTAIN_PHASE_STARTING_APP     1
+#define LI_LAUNCH_CURTAIN_PHASE_WAITING_WINDOW   2
+#define LI_LAUNCH_CURTAIN_PHASE_FOCUSING_WINDOW  3
+#define LI_LAUNCH_CURTAIN_PHASE_ATTENTION_NEEDED 4
+#define LI_LAUNCH_CURTAIN_PHASE_READY            5 // From here on the curtain is lifted for good
+#define LI_LAUNCH_CURTAIN_PHASE_DISMISSED        6
+#define LI_LAUNCH_CURTAIN_PHASE_TIMED_OUT        7
+#define LI_LAUNCH_CURTAIN_PHASE_FAILED           8
+
+#define LI_LAUNCH_CURTAIN_FLAG_NO_GAME_WINDOW    0x01
+#define LI_LAUNCH_CURTAIN_FLAG_WINDOW_SEEN       0x02
+#define LI_LAUNCH_CURTAIN_FLAG_SECURE_DESKTOP    0x04
+#define LI_LAUNCH_CURTAIN_FLAG_DISMISSIBLE       0x08 // The player may lift the curtain from the client
+
+#define LI_LAUNCH_CURTAIN_PROMPT_NONE      0
+#define LI_LAUNCH_CURTAIN_PROMPT_UPDATE    1
+#define LI_LAUNCH_CURTAIN_PROMPT_SIGN_IN   2
+#define LI_LAUNCH_CURTAIN_PROMPT_OTHER     3
+#define LI_LAUNCH_CURTAIN_PROMPT_ADMIN     4 // Windows administrator approval (UAC)
+
+typedef void(*ConnListenerLaunchCurtain)(const LI_LAUNCH_CURTAIN_STATE* state);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -692,6 +740,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetTextFocus setTextFocus;
     ConnListenerResolutionChanged resolutionChanged;
     ConnListenerQuickSuspendState quickSuspendState; // NULL allowed
+    ConnListenerLaunchCurtain launchCurtain; // NULL allowed
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1301,6 +1350,12 @@ int LiGetClientRoamingStatus(void);
 
 // Number of successful moves in this connection.
 uint32_t LiGetClientRoamingCount(void);
+
+// Launch curtain (control message 0x5548). Returns true when the launch asked for it
+// (STREAM_CONFIGURATION.launchCurtain), the host listed 0x5548 in its RTSP DESCRIBE response
+// and the encrypted control stream is in use. Valid after the RTSP handshake. When it returns
+// false after a launch that asked for it, the client should lift its curtain at once.
+bool LiIsLaunchCurtainNegotiated(void);
 
 // Quick Suspend (control message 0x554B): freezes the running game on the host and resumes it.
 // Nothing is ever sent unless the host announced it, so a client can offer the feature just by

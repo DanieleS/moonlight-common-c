@@ -2,6 +2,7 @@
 #include "Rtsp.h"
 #include "FrameWarp.h"
 #include "QuickSuspend.h"
+#include "LaunchCurtain.h"
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
@@ -1339,6 +1340,22 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             else {
                 QuickSuspendNegotiated = true;
                 Limelog("Quick Suspend: advertised by the host\n");
+            }
+        }
+
+        // Launch curtain: the launch asked for it and the host lists 0x5548 in an a=x-rl-control
+        // line. Same rule as Quick Suspend: the encrypted control stream of a Sunshine family
+        // host only. Otherwise the client sees it as not negotiated and lifts its curtain.
+        if (LaunchCurtainIsListed(response.payload)) {
+            if (!StreamConfig.launchCurtain) {
+                Limelog("Launch curtain: offered by the host, not asked for by this launch\n");
+            }
+            else if (!IS_SUNSHINE() || !APP_VERSION_AT_LEAST(7, 1, 431)) {
+                Limelog("Launch curtain: needs the encrypted control stream, not using it\n");
+            }
+            else {
+                LaunchCurtainNegotiated = true;
+                Limelog("Launch curtain: offered by the host, enabled\n");
             }
         }
 

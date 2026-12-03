@@ -2,6 +2,7 @@
 #include "ClientRoaming.h"
 #include "FrameWarp.h"
 #include "QuickSuspend.h"
+#include "LaunchCurtain.h"
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -90,6 +91,7 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t focusType;
         } setTextFocus;
         LI_QUICK_SUSPEND_STATE quickSuspend;
+        LI_LAUNCH_CURTAIN_STATE launchCurtain;
         struct {
             uint32_t width;
             uint32_t height;
@@ -177,6 +179,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_FRAME_WARP_TAGS 21
 #define IDX_FRAME_WARP_MASK 22
 #define IDX_QUICK_SUSPEND 23
+#define IDX_LAUNCH_CURTAIN 24
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -206,6 +209,7 @@ static const short packetTypesGen3[] = {
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
     -1,     // Quick Suspend (unused)
+    -1,     // Launch curtain (unused)
 };
 static const short packetTypesGen4[] = {
     0x0606, // Request IDR frame
@@ -232,6 +236,7 @@ static const short packetTypesGen4[] = {
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
     -1,     // Quick Suspend (unused)
+    -1,     // Launch curtain (unused)
 };
 static const short packetTypesGen5[] = {
     0x0305, // Start A
@@ -258,6 +263,7 @@ static const short packetTypesGen5[] = {
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
     -1,     // Quick Suspend (unused)
+    -1,     // Launch curtain (unused)
 };
 static const short packetTypesGen7[] = {
     0x0305, // Start A
@@ -284,6 +290,7 @@ static const short packetTypesGen7[] = {
     -1,     // Frame Warp tags (unused)
     -1,     // Frame Warp HUD mask (unused)
     -1,     // Quick Suspend (unused)
+    -1,     // Launch curtain (unused)
 };
 static const short packetTypesGen7Enc[] = {
     0x0302, // Request IDR frame
@@ -310,6 +317,7 @@ static const short packetTypesGen7Enc[] = {
     FRAME_WARP_ID_TAGS, // Frame Warp frame tags (Rubylight protocol extension)
     FRAME_WARP_ID_MASK, // Frame Warp HUD mask (Rubylight protocol extension)
     QUICK_SUSPEND_ID, // Quick Suspend (Rubylight protocol extension)
+    LAUNCH_CURTAIN_ID, // Launch curtain (Rubylight protocol extension)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -1254,6 +1262,11 @@ static void asyncCallbackThreadFunc(void* context) {
             // behind a push, so nothing is collapsed here.
             ListenerCallbacks.quickSuspendState(&queuedCb->data.quickSuspend);
             break;
+        case IDX_LAUNCH_CURTAIN:
+            // Delivered in order and never collapsed: a lifting frame must not be swallowed
+            // by a heartbeat queued after it. The client filters by sequence.
+            ListenerCallbacks.launchCurtain(&queuedCb->data.launchCurtain);
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1275,7 +1288,8 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == packetTypes[IDX_DS_ADAPTIVE_TRIGGERS] ||
            packetType == packetTypes[IDX_TEXT_FOCUS] ||
            packetType == packetTypes[IDX_RESOLUTION_CHANGE] ||
-           packetType == packetTypes[IDX_QUICK_SUSPEND];
+           packetType == packetTypes[IDX_QUICK_SUSPEND] ||
+           packetType == packetTypes[IDX_LAUNCH_CURTAIN];
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
@@ -1421,6 +1435,24 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         }
 
         queuedCb->typeIndex = IDX_QUICK_SUSPEND;
+    }
+    else if (ctlHdr->type == packetTypes[IDX_LAUNCH_CURTAIN]) {
+        int payloadLength = packetLength - (int)sizeof(*ctlHdr);
+
+        // A host that wasn't asked, or didn't offer it, gets nothing from us. A frame that
+        // breaks a rule of the layout is dropped, not the stream.
+        if (!LaunchCurtainNegotiated || !(EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2)) {
+            Limelog("Ignoring a launch curtain message the host sent without being asked\n");
+            free(queuedCb);
+            return;
+        }
+        if (payloadLength > LAUNCH_CURTAIN_MAX_PAYLOAD ||
+                !LaunchCurtainDecode((const uint8_t*)(ctlHdr + 1), payloadLength, &queuedCb->data.launchCurtain)) {
+            free(queuedCb);
+            return;
+        }
+
+        queuedCb->typeIndex = IDX_LAUNCH_CURTAIN;
     }
     else {
         // Unhandled packet type from needsAsyncCallback()
@@ -2676,6 +2708,10 @@ int LiRequestResolutionChange(int width, int height) {
     payload[2] = LE32((uint32_t)height);
     return sendMessageAndForget(packetTypes[IDX_DYNAMIC_PARAM_CHANGE], sizeof(payload), payload,
                                 CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -4;
+}
+
+bool LiIsLaunchCurtainNegotiated(void) {
+    return LaunchCurtainNegotiated;
 }
 
 bool LiIsQuickSuspendNegotiated(void) {
