@@ -57,6 +57,7 @@ static uint32_t firstPacketRtpTimestamp;
 static bool dropStatePending;
 static bool idrFrameProcessed;
 static uint16_t pyrowaveCriticalPackets;
+static uint64_t captureStartHostUs;
 
 #define DR_CLEANUP -1000
 
@@ -118,6 +119,7 @@ void initializeVideoDepacketizer(int pktSize) {
     idrFrameProcessed = false;
     consecutiveFrameDrops = 0;
     pyrowaveCriticalPackets = 0;
+    captureStartHostUs = 0;
     strictIdrFrameWait = !isReferenceFrameInvalidationEnabled();
 }
 
@@ -529,6 +531,7 @@ static void reassembleFrame(int frameNumber, bool frameIsLTR) {
             qdu->decodeUnit.rtpTimestamp = firstPacketRtpTimestamp;
             qdu->decodeUnit.enqueueTimeUs = PltGetMicroseconds();
             qdu->decodeUnit.pyrowaveCriticalPackets = pyrowaveCriticalPackets;
+            qdu->decodeUnit.captureStartHostUs = captureStartHostUs;
 
             // These might be wrong for a few frames during a transition between SDR and HDR,
             // but the effects shouldn't very noticable since that's an infrequent operation.
@@ -1080,6 +1083,20 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
         else {
             // Other versions don't have a frame header at all
             frameHeaderSize = 0;
+        }
+
+        // With capture timing negotiated, the short header carries 8 more bytes
+        captureStartHostUs = 0;
+        if (CaptureTimingEnabled && frameHeaderSize == 8 &&
+                currentPos.data[currentPos.offset] == 0x01) {
+            frameHeaderSize += 8;
+            if (currentPos.length < frameHeaderSize) {
+                // The access unit cannot be decoded without the complete header.
+                goto corruptFrame;
+            }
+            BYTE_BUFFER timing;
+            BbInitializeWrappedBuffer(&timing, currentPos.data, currentPos.offset + 8, 8, BYTE_ORDER_LITTLE);
+            BbGet64(&timing, &captureStartHostUs);
         }
 
         LC_ASSERT_VT(currentPos.length >= frameHeaderSize);
