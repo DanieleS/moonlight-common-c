@@ -2,6 +2,9 @@
 
 #include <rs.h>
 
+// Maximum total (data + parity) shards in one Reed-Solomon block over GF(2^8)
+#define FEC_SHARDS_MAX 255
+
 #if defined(LC_DEBUG) && !defined(LC_FUZZING)
 // This enables FEC validation mode with a synthetic drop
 // and recovered packet checks vs the original input. It
@@ -309,6 +312,12 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     int receiveSize = StreamConfig.packetSize + MAX_RTP_HEADER_SIZE;
     int packetBufferSize = receiveSize + sizeof(RTPV_QUEUE_ENTRY);
 
+    // Every shard in an FEC block is the same size on the wire, except for the
+    // final data packet of the frame which may be shorter. The host is allowed
+    // to send smaller packets than we requested, so recovered packets must use
+    // the size we actually observed rather than our requested packet size.
+    int recoveredPacketLength = 0;
+
 #ifdef FEC_VALIDATION_MODE
     // Choose a packet to drop
     unsigned int dropIndex = rand() % queue->bufferDataPackets;
@@ -319,6 +328,10 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     PRTPV_QUEUE_ENTRY entry = queue->pendingFecBlockList.head;
     while (entry != NULL) {
         unsigned int index = U16(entry->packet->sequenceNumber - queue->bufferLowestSequenceNumber);
+
+        if (entry->length > recoveredPacketLength) {
+            recoveredPacketLength = entry->length;
+        }
 
 #ifdef FEC_VALIDATION_MODE
         if (index == dropIndex) {
@@ -402,7 +415,7 @@ cleanup_packets:
                     // Check the packet contents if this was our known drop
                     PNV_VIDEO_PACKET droppedNvPacket = (PNV_VIDEO_PACKET)(((char*)droppedRtpPacket) + dataOffset);
                     int droppedDataLength = droppedRtpPacketLength - dataOffset - sizeof(*nvPacket);
-                    int recoveredDataLength = StreamConfig.packetSize - sizeof(*nvPacket);
+                    int recoveredDataLength = recoveredPacketLength - dataOffset - sizeof(*nvPacket);
                     int j;
                     int recoveryErrors = 0;
 
@@ -472,7 +485,7 @@ cleanup_packets:
                 // it may be a legitimate part of the H.264 bytestream.
 
                 LC_ASSERT(isBefore16(rtpPacket->sequenceNumber, queue->bufferFirstParitySequenceNumber));
-                queuePacket(queue, queueEntry, rtpPacket, StreamConfig.packetSize + dataOffset, false, true);
+                queuePacket(queue, queueEntry, rtpPacket, recoveredPacketLength, false, true);
             } else if (packets[i] != NULL) {
                 free(packets[i]);
             }
@@ -857,6 +870,18 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         return RTPF_RET_REJECTED;
     }
 
+    // Reed-Solomon over GF(2^8) supports at most 255 shards in total
+    uint32_t bufferDataPackets = (nvPacket->fecInfo & 0xFFC00000) >> 22;
+    uint32_t fecPercentage = (nvPacket->fecInfo & 0xFF0) >> 4;
+    uint32_t bufferParityPackets = (bufferDataPackets * fecPercentage + 99) / 100;
+    if (bufferParityPackets > 0 && bufferDataPackets + bufferParityPackets > FEC_SHARDS_MAX) {
+        atomic_fetch_add_explicit(&queue->stats.packetCountFecInvalid, 1, memory_order_relaxed);
+        Limelog("Rejecting video packet with invalid FEC shard count: %u + %u > %u\n",
+                bufferDataPackets, bufferParityPackets, FEC_SHARDS_MAX);
+        LC_ASSERT_VT(false);
+        return RTPF_RET_REJECTED;
+    }
+
     // Reinitialize the queue if it's empty after a frame delivery or
     // if we can't finish a frame before receiving the next one.
     if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
@@ -998,9 +1023,9 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         queue->missingPackets = 0;
         queue->useFastQueuePath = true;
         queue->reportedLostFrame = false;
-        queue->bufferDataPackets = (nvPacket->fecInfo & 0xFFC00000) >> 22;
-        queue->fecPercentage = (nvPacket->fecInfo & 0xFF0) >> 4;
-        queue->bufferParityPackets = (queue->bufferDataPackets * queue->fecPercentage + 99) / 100;
+        queue->bufferDataPackets = bufferDataPackets;
+        queue->fecPercentage = fecPercentage;
+        queue->bufferParityPackets = bufferParityPackets;
         queue->bufferFirstParitySequenceNumber = U16(queue->bufferLowestSequenceNumber + queue->bufferDataPackets);
         queue->bufferHighestSequenceNumber = U16(queue->bufferFirstParitySequenceNumber + queue->bufferParityPackets - 1);
         queue->multiFecCurrentBlockNumber = fecCurrentBlockNumber;
@@ -1029,7 +1054,7 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     LC_ASSERT_VT(fecCurrentBlockNumber == queue->multiFecCurrentBlockNumber);
     LC_ASSERT_VT(((nvPacket->multiFecBlocks >> 6) & 0x3) == queue->multiFecLastBlockNumber);
 
-    LC_ASSERT_VT((nvPacket->flags & FLAG_EOF) || length - dataOffset == StreamConfig.packetSize);
+    LC_ASSERT_VT(length - dataOffset <= StreamConfig.packetSize);
     if (!queuePacket(queue, packetEntry, packet, length, !isBefore16(packet->sequenceNumber, queue->bufferFirstParitySequenceNumber), false)) {
         return RTPF_RET_REJECTED;
     }
