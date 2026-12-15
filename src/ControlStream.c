@@ -626,8 +626,18 @@ static void queueFrameInvalidationTuple(uint32_t startFrame, uint32_t endFrame) 
     }
 }
 
+// When the last IDR request was made (PltGetMillis()), by anyone. The video receive thread
+// uses it to give each request a full response window before repeating it.
+static atomic_uint_fast64_t lastIdrRequestMs;
+
+uint64_t connectionLastIdrRequestMs(void) {
+    return atomic_load_explicit(&lastIdrRequestMs, memory_order_relaxed);
+}
+
 // Request an IDR frame on demand by the decoder
 void LiRequestIdrFrame(void) {
+    atomic_store_explicit(&lastIdrRequestMs, PltGetMillis(), memory_order_relaxed);
+
     // Any reference frame invalidation requests should be dropped now.
     // We require a full IDR frame to recover.
     freeBasicLbqList(LbqFlushQueueItems(&referenceFrameControlQueue));

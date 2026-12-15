@@ -824,6 +824,26 @@ void requestDecoderRefresh(void) {
     LiRequestIdrFrame();
 }
 
+// Minimum time between IDR requests made on a receive timeout
+#define IDR_RETRY_WINDOW_MS 500
+
+// Called by the receive thread when the socket times out with no video. If the IDR we
+// asked for was lost on a still screen, the host has nothing else to send, so no frame
+// will arrive to make us ask again. Repeat the request, at most once per window.
+void retryIdrOnReceiveTimeout(void) {
+    if (!waitingForIdrFrame) {
+        return;
+    }
+
+    uint64_t now = PltGetMillis();
+    if (now - connectionLastIdrRequestMs() < IDR_RETRY_WINDOW_MS) {
+        return;
+    }
+
+    Limelog("Retrying IDR frame request after video receive timeout\n");
+    LiRequestIdrFrame();
+}
+
 // Return 1 if packet is the first one in the frame
 static bool isFirstPacket(uint8_t flags, uint8_t fecBlockNumber) {
     // Clear the picture data flag
