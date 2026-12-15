@@ -417,6 +417,10 @@ static void VideoReceiveThreadProc(void* context) {
                     break;
                 }
             }
+            else {
+                // A lost recovery frame can be the last video a still screen sends
+                retryIdrOnReceiveTimeout();
+            }
 
             // Receive timed out; try again
             continue;
